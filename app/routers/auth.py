@@ -83,14 +83,6 @@ async def login(data: LoginRequest) -> Response:
     return response
 
 
-@router.get("/user", response_model=AuthUser)
-async def user(response: Response, session: Annotated[CurrentSession, Depends(get_current_session)]):
-    """Получение данных пользователя"""
-
-    response.headers["Cache-Control"] = "no-store"
-    return AuthUser(user_id=session.user_id, username=session.username)
-
-
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
 async def logout(token: SessionCookie) -> Response:
     """Выход из лк"""
@@ -102,3 +94,11 @@ async def logout(token: SessionCookie) -> Response:
         COOKIE_NAME, path="/", httponly=True, secure=COOKIE_SECURE, samesite="strict",
     )
     return response
+
+
+@router.get("/user", response_model=AuthUser)
+async def user(response: Response, session: Annotated[CurrentSession, Depends(get_current_session)]):
+    """Получение данных пользователя"""
+
+    response.headers["Cache-Control"] = "no-store"
+    return AuthUser(user_id=session.user_id, username=session.username)
