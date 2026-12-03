@@ -95,3 +95,19 @@ class Tool(BaseModel):
     tool_name: str
     arguments: Dict[str, Any]
     tool_call_id: str | None = None
+
+
+class DeltaType(str, Enum):
+    """
+        Типы дельты
+        delta - llm отдал чанк
+        reset - llm закончил выдачу чанков
+    """
+    DELTA = "delta"
+    RESET = "reset"
+
+
+class Delta():
+    """Схема чанка из llm при стриминг аутпуте"""
+    type: DeltaType
+    text: str

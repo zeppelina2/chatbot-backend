@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import secrets
+from contextlib import aclosing
 from datetime import datetime, timedelta, timezone
 
 from argon2 import PasswordHasher
@@ -15,10 +16,12 @@ from app.schemas import (
     Message,
     DeleteMessageListSchema,
     Role,
+    Tool,
     DialogueWithMessagesSchema,
     DialogueSchema,
     DialogueListSchema,
-    Tool
+    Delta,
+    DeltaType
 )
 
 from app.tools.chunking_md_file import create_knowlege_library_from_markdown, ChunkPath, save_chunks
@@ -125,10 +128,11 @@ class Bot:
         # максимальное количество обращений к инструментам
         # (всего, не каждого по отдельности)
         max_steps=10
-    ) -> AsyncGenerator[Message]:
+    ) -> AsyncGenerator[Message | Delta, None]:
+        """Отдаёт события delta/reset для клиента и полные сообщения для записи в БД."""
         try:
             # контекст для модели
-            messages_for_llm = [
+            context = [
                 Message(
                     role=Role.SYSTEM,
                     content=self.prompts["system_ecumene_prompt"],
@@ -139,38 +143,51 @@ class Bot:
             for i in range(max_steps):
                 print("ИТЕРАЦИЯ: ", i)
                 print("\n")
+
+                parts: list[str] = []
+                tool = None
+
                 # обращение к LLM
-                response = await self.llm_provider.generate_completion_with_tools_async(
-                    messages_for_llm,
-                    self.tools,
-                )
+                chunks = self.llm_provider.stream_completion_with_tools_async(context, self.tools)
 
-                # если в ответе tools
-                if (isinstance(response, Tool)):
-                    tool_func = self.tools.get(response.tool_name)
-                    # выбрасываем сообщение от LLM на запрос tool, оно будет записано в базу
-                    assistant_tool_call = self.llm_provider.tool_to_assistant_message(response)
-                    messages_for_llm.append(assistant_tool_call)
-                    yield assistant_tool_call
-                    print("response.tool_name: ", response.tool_name)
-                    print("\n")
-                    print("response.arguments for tool: ", response.arguments)
-                    print("\n")
-                    # обращаемся к инструменту
-                    result = tool_func(**response.arguments)
-                    print("tool result: ", result)
-                    print("\n")
-                    tool_content = str(result)
-                    new_message = Message(role=Role.TOOL, content=tool_content, tool_call_id=response.tool_call_id)
-                    # выбрасываем сообщение от tools, оно будет записано в базу
-                    yield new_message
-                    messages_for_llm.append(new_message)
+                async with aclosing(chunks):
+                    async for chunk in chunks:
+                        if isinstance(chunk, Tool):
+                            tool = chunk
+                        else:
+                            parts.append(chunk)
+                            yield {"type": DeltaType.DELTA, "text": chunk}
 
-                # если в ответе сообщение
-                if (isinstance(response, Message)):
-                    # выбрасываем сообщение от LLM, оно будет записано в базу
-                    yield response
+                if tool is None:
+                    yield Message(role=Role.ASSISTANT, content="".join(parts))
                     return
+
+                # Текст до вызова инструмента был черновиком этого шага.
+                if parts:
+                    yield {"type": DeltaType.RESET}
+
+                # формируем сообщение ассистента с вызовом инструмента
+                call = self.llm_provider.tool_to_assistant_message(tool)
+
+                # обращаемся к инструменту
+                result = self.tools[tool.tool_name](**tool.arguments)
+                print("response.tool_name: ", tool.tool_name)
+                print("\n")
+                print("response.arguments for tool: ", tool.arguments)
+                print("\n")
+                print("tool call: ", result)
+                print("\n")
+                # формируем сообщение - ответ от tools
+                reply = Message(
+                    role=Role.TOOL, content=str(result), tool_call_id=tool.tool_call_id,
+                )
+                print("tool reply: ", reply)
+                print("\n")
+                context.extend([call, reply])
+                # выбрасываем сообщение от LLM на запрос tool, оно будет записано в базу
+                yield call
+                # выбрасываем сообщение - ответ от tools, оно будет записано в базу
+                yield reply
 
             # сообщение, что LLM вышла из цикла по max_steps, а не по ответу
             yield Message(role=Role.ASSISTANT, content="Не могу понять ваш запрос. Пожалуйста, попробуйте перефразировать.")
@@ -249,9 +266,8 @@ class Bot:
         return edit_dialogue
 
 
-    async def generate_dialogue_name(self, message: str) -> DialogueListSchema:
-        new_dialogue_name = await self.llm_provider.generate_dialogue_name_async(message)
-        return new_dialogue_name
+    async def generate_dialogue_name(self, message: str) -> str:
+        return await self.llm_provider.generate_dialogue_name_async(message)
 
 
     async def delete_dialogue(self, chat_id: UUID, *, user_id: UUID) -> None:

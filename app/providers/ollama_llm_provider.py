@@ -1,3 +1,5 @@
+from contextlib import aclosing
+from collections.abc import AsyncGenerator
 from typing import Any
 from ollama import AsyncClient
 import yaml
@@ -80,37 +82,43 @@ class OllamaLLMProvider:
         return prepared_messages
 
 
-    # метод, работающий с tools
-    async def generate_completion_with_tools_async(
+    async def stream_completion_with_tools_async(
         self,
         messages: list[Message],
-        tools: dict[str, Any]
-    ) -> Tool | Message:
-        response = await self.async_client.chat(
+        tools: dict[str, Any],
+    ) -> AsyncGenerator[str | Tool, None]:
+        """Отдаёт фрагменты текста и, если модель запросила инструмент, один Tool в конце."""
+        stream = await self.async_client.chat(
             model=self.ollama_model,
             messages=self.prepare_messages_for_ollama(messages),
-            # передаем список инструментов
             tools=list(tools.values()),
-            think=False
+            stream=True,
+            think=False,
         )
+        first_call = None
+        finished = False
 
-        # обрабатываем ответ с tools, берем только один tool,
-        # не будем позволять работать с несколькими тулами одновременно,
-        # пусть модель обращается к тулам последовательно
-        if (response.message.tool_calls):
-            call = response.message.tool_calls[0]
-            tool_name = call.function.name
-            arguments = call.function.arguments
+        async with aclosing(stream): # асинхронный контекстный менеджер
+            # aclosing(stream) закрывает поток ответа, полученный от self.async_client.chat(..., stream=True)
+            # по сути aclosing заменяет try: ... finally: await stream.aclose() на следующий код
+            async for chunk in stream:
+                if chunk.message.tool_calls and first_call is None:
+                    first_call = chunk.message.tool_calls[0]
+                if chunk.message.content and first_call is None:
+                    yield chunk.message.content
+                if chunk.done:
+                    finished = True
+                    break
 
-            return Tool(
-                tool_name=tool_name,
-                arguments=arguments,
+        if not finished:
+            raise RuntimeError("Поток Ollama завершился без финального события")
+
+        if first_call is not None:
+            yield Tool(
+                tool_name=first_call.function.name,
+                arguments=first_call.function.arguments,
                 tool_call_id=f"call_{uuid4().hex}",
             )
-        else:
-            # обрабатываем ответ с message
-            return Message(content=response.message.content, role=Role.ASSISTANT)
-
 
     # функция берет json и делает из него строку
     @staticmethod # это значит, что self не нужен
