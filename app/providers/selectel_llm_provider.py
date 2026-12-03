@@ -1,9 +1,8 @@
 from openai import AsyncOpenAI
-from typing import Any
 import yaml
 import inspect
 import json
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
 from typing import Any, get_type_hints
 from openai.types.chat import ChatCompletionToolParam
 from pydantic import ConfigDict, create_model
@@ -80,52 +79,78 @@ class SelectelLLMProvider:
         return schemas
 
 
-    # метод, работающий с tools
-    async def generate_completion_with_tools_async(
+    async def stream_completion_with_tools_async(
         self,
         messages: list[Message],
         tools: dict[str, Callable[..., Any]],
-    ) -> Tool | Message:
-        # опишем tool схему
-        tool_options: dict[str, Any] = {
-            "tools": self.create_tool_schemas(tools),
-            "tool_choice": "auto",
-            "parallel_tool_calls": False,
-        }
+    ) -> AsyncGenerator[str | Tool, None]:
+        """Отдаёт фрагменты текста и один собранный вызов инструмента."""
+        print("используется selectel")
+        tool_options: dict[str, Any] = {}
+        if tools:
+            tool_options = {
+                "tools": self.create_tool_schemas(tools),
+                "tool_choice": "auto",
+                "parallel_tool_calls": False,
+            }
 
-        response = await self.async_client.chat.completions.create(
+        stream = await self.async_client.chat.completions.create(
             model=self.selectel_model,
             messages=messages,
-            stream=False,
-            extra_body={
-                "chat_template_kwargs": {
-                    "enable_thinking": False,
-                },
-            },
+            stream=True,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
             **tool_options,
         )
-        
-        response_message = response.choices[0].message
 
-        # обрабатываем ответ с tools, берем только один tool,
-        # не будем позволять работать с несколькими тулами одновременно,
-        # пусть модель обращается к тулам последовательно
-        if (response_message.tool_calls):
-            call = response_message.tool_calls[0]
-            tool_name = call.function.name
-            arguments = json.loads(call.function.arguments)
+        call_id = ""
+        tool_name = ""
+        argument_parts: list[str] = []
+        has_tool_call = False
+        finish_reason = None
 
-            return Tool(
-                tool_name=tool_name,
-                arguments=arguments,
-                tool_call_id=call.id,
-            )
-        else:
-            # обрабатываем ответ с message
-            return Message(content=response_message.content, role=Role.ASSISTANT)
+        async with stream:
+            async for chunk in stream:
+                if not chunk.choices:
+                    continue
 
+                choice = chunk.choices[0]
+                for call in choice.delta.tool_calls or []:
+                    if call.index != 0:
+                        continue
+                    has_tool_call = True
+                    if call.id:
+                        call_id = call.id
+                    if call.function:
+                        tool_name += call.function.name or ""
+                        if call.function.arguments:
+                            argument_parts.append(call.function.arguments)
 
-   # метод, генерирующий имя для диалога
+                if choice.delta.content and not has_tool_call:
+                    yield choice.delta.content
+
+                if choice.finish_reason is not None:
+                    finish_reason = choice.finish_reason
+                    break
+
+        if finish_reason is None:
+            raise RuntimeError("Поток Selectel завершился без финального события")
+        if finish_reason not in ("stop", "tool_calls"):
+            raise RuntimeError(f"Selectel прервал генерацию: {finish_reason}")
+        if not has_tool_call and finish_reason == "stop":
+            return
+        if not call_id or not tool_name:
+            raise ValueError("В ответе Selectel отсутствует ID или имя инструмента")
+
+        arguments = json.loads("".join(argument_parts))
+        if not isinstance(arguments, dict):
+            raise ValueError("Аргументы инструмента должны быть JSON-объектом")
+
+        yield Tool(tool_name=tool_name, arguments=arguments, tool_call_id=call_id)
+
+    @staticmethod
+    def tool_to_str(tool: Tool) -> str:
+        return tool.model_dump_json(indent=2, ensure_ascii=False)
+
     async def generate_dialogue_name_async(
         self,
         message: str,
