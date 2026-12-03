@@ -11,13 +11,13 @@ DATABASE = PostgresDBProvider(DATABASE_URL)
 
 
 OLLAMA_URL="http://localhost:11434"
-OLLAMA_MODEL="qwen3.6:27b"
+OLLAMA_MODEL="qwen3.8:27b"
 OLLAMA_TIMEOUT=120
 
 
-SELECTEL_URL="https://api.selectel.ru/aig/v1"
-SELECTEL_API_KEY=os.environ["SELECTEL_API_KEY"]
-SELECTEL_MODEL="qwen/qwen3.6-27b"
+# SELECTEL_URL="https://api.selectel.ru/aig/v1"
+# SELECTEL_API_KEY=os.environ["SELECTEL_API_KEY"]
+# SELECTEL_MODEL="qwen/qwen3.6-27b" # надо посмотреть, есть ли в selectel 3.8-27b?
 
 
 # список документов .md в папке resources
