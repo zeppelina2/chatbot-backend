@@ -21,7 +21,7 @@ Username = Annotated[str, StringConstraints(
 
 class LoginRequest(BaseModel):
     username: Username
-    password: SecretStr = Field(min_length=1, max_length=256)
+    password: SecretStr = Field(min_length=5, max_length=256)
 
 
 class RegisterRequest(LoginRequest):
