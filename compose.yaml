@@ -1,0 +1,39 @@
+name: magnus-backend
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://chatbot:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in backend .env}@db:5432/message_bot
+      SELECTEL_API_KEY: ${SELECTEL_API_KEY:?Set SELECTEL_API_KEY in backend .env}
+      WS_ALLOWED_ORIGINS: ${WS_ALLOWED_ORIGINS:-http://localhost}
+      AUTH_COOKIE_SECURE: "${AUTH_COOKIE_SECURE:-false}"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5433:5432"
+    environment:
+      POSTGRES_DB: message_bot
+      POSTGRES_USER: chatbot
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in backend .env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "chatbot", "-d", "message_bot"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+volumes:
+  pg_data:
+    name: ${POSTGRES_VOLUME:-magnus_backend_pg_data}
