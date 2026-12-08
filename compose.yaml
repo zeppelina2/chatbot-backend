@@ -8,7 +8,7 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
-      DATABASE_URL: postgresql+asyncpg://chatbot:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in backend .env}@db:5432/message_bot
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in backend .env}
       SELECTEL_API_KEY: ${SELECTEL_API_KEY:?Set SELECTEL_API_KEY in backend .env}
       WS_ALLOWED_ORIGINS: ${WS_ALLOWED_ORIGINS:-http://localhost}
       AUTH_COOKIE_SECURE: "${AUTH_COOKIE_SECURE:-false}"
@@ -22,13 +22,13 @@ services:
     ports:
       - "127.0.0.1:5433:5432"
     environment:
-      POSTGRES_DB: message_bot
-      POSTGRES_USER: chatbot
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in backend .env}
+      POSTGRES_USER: ${POSTGRES_LOGIN:?Set POSTGRES_LOGIN in backend .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in backend .env}
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "chatbot", "-d", "message_bot"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "chatbot", "-d", "${POSTGRES_DB:?Set POSTGRES_DB in backend .env}"]
       interval: 5s
       timeout: 3s
       retries: 20
