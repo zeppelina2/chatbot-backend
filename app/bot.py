@@ -140,15 +140,42 @@ class Bot:
                 *messages
             ]
 
-            for i in range(max_steps):
+            # на последней итерации max_steps + 1 говорим llm,
+            # чтобы обобщила ответы, так как превышено максимальное количество обращений к инструментам
+            for i in range(max_steps + 1):
                 print("ИТЕРАЦИЯ: ", i)
                 print("\n")
 
+                is_final_step = i == max_steps
+                available_tools = self.tools
+                
+                if is_final_step:
+                    # на последнем шаге не даем llm никаких инструментов
+                    # также добавляем в конец сообщение от user,
+                    # потому что llm просит, без него присылает ошибку
+                    available_tools = {}
+                    context.extend([
+                        # добавляем инструкцию к финальному шагу, что поиск завершен,
+                        # надо дать ответ по имеющимся данным
+                        Message(
+                            role=Role.SYSTEM,
+                            content=self.prompts['system_prompt_end_of_tool_calls']
+                        ),
+                        Message(
+                            role=Role.USER,
+                            content="Продолжай"
+                        )
+                    ])
+                
                 parts: list[str] = []
                 tool = None
 
+                if is_final_step:
+                    print(f"last_step_context={context[len(context) - 1].content}")
+                    
+
                 # обращение к LLM
-                chunks = self.llm_provider.stream_completion_with_tools_async(context, self.tools)
+                chunks = self.llm_provider.stream_completion_with_tools_async(context, available_tools)
 
                 async with aclosing(chunks):
                     async for chunk in chunks:
@@ -160,6 +187,21 @@ class Bot:
 
                 if tool is None:
                     yield Message(role=Role.ASSISTANT, content="".join(parts))
+                    return
+
+                # на финальном шаге нет вызовов инструментов, не идем дальше
+                if is_final_step:
+                    # До вызова инструмента модель могла вывести черновик в чат
+                    if parts:
+                        yield {"type": DeltaType.RESET}
+
+                    text = (
+                        f"После {max_steps} шагов поиска на этапе подготовки ответа "
+                        f"провайдер вернул запрос инструмента «{tool.tool_name}». "
+                        "Лимит вызовов исчерпан."
+                    )
+                    yield {"type": DeltaType.DELTA, "text": text}
+                    yield Message(role=Role.ASSISTANT, content=text)
                     return
 
                 # Текст до вызова инструмента был черновиком этого шага.
@@ -181,17 +223,11 @@ class Bot:
                 reply = Message(
                     role=Role.TOOL, content=str(result), tool_call_id=tool.tool_call_id,
                 )
-                print("tool reply: ", reply)
-                print("\n")
                 context.extend([call, reply])
                 # выбрасываем сообщение от LLM на запрос tool, оно будет записано в базу
                 yield call
                 # выбрасываем сообщение - ответ от tools, оно будет записано в базу
                 yield reply
-
-            # сообщение, что LLM вышла из цикла по max_steps, а не по ответу
-            yield Message(role=Role.ASSISTANT, content="Не могу понять ваш запрос. Пожалуйста, попробуйте перефразировать.")
-            return
 
         except Exception as e:
             raise Exception(f"Ошибка при запросе к LLM: {str(e)}") from e
