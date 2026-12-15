@@ -48,31 +48,6 @@ def estimate_text_tokens(text: str) -> int:
     return math.ceil(len(text) / TOKEN_LENGTH)
 
 
-def estimate_messages_tokens(messages: list[Message]) -> int:
-    """Оценить число токенов списка сообщений"""
-    token_len = 0
-
-    for message in messages:
-        token_len += estimate_text_tokens(message.content or "")
-
-        if (message.tool_calls):
-            # преващаем tool_calls в JSON строку, включая имена инструментов и
-            # их аргументы
-            tool_calls_json = message.model_dump_json(include={"tool_calls"})
-            token_len += estimate_text_tokens(tool_calls_json)
-
-    return token_len
-
-
-def remove_oldest_tool_exchange(history: list[Message]) -> list[Message]:
-    """Удалить весь предыдущий контекст с ответами и вызовами tool и заменить их системным промптом"""
-
-    new_history = [message for message in history if (
-        message.role != Role.TOOL and not message.tool_calls)]
-
-    return new_history
-
-
 class Bot:
     def __init__(self, llm_provider, db_provider, doc_path_list):
         self.llm_provider = llm_provider
@@ -97,6 +72,7 @@ class Bot:
             "search_chunk_paths_by_word": self.search_chunk_paths_by_word,
         }
 
+
     def search_chunks_by_paths(
             self, paths: list[ChunkPath]) -> ChunkSearchResult:
         """
@@ -117,6 +93,7 @@ class Bot:
             knowlege_library=self.knowlege_library,
             paths=paths,
         )
+
 
     def search_chunk_paths_by_word(
         self,
@@ -146,6 +123,110 @@ class Bot:
             regex=regex,
         )
 
+
+    def format_history(
+        self,
+        history: list[Message]
+    ) -> list[Message]:
+        """
+        Форматируем историю сообщений.
+        Если история превышает MAX_MESSAGE_TOKENS, удаляем все сообщения/обращения tools.
+        
+        todo на будущее: если контекст превышен, даже если удалить tools, то надо что-то делать с сообщениями пользователь/ассистент
+        """
+
+        token_len = 0
+
+        # Оценим число токенов списка сообщений
+        for message in history:
+            token_len += estimate_text_tokens(message.content or "")
+
+            if (message.tool_calls):
+                # преващаем tool_calls в JSON строку, включая имена инструментов и
+                # их аргументы
+                tool_calls_json = message.model_dump_json(include={"tool_calls"})
+                token_len += estimate_text_tokens(tool_calls_json)
+
+        # удаляем ненужные сообщения при превышении контекста
+        if (token_len > MAX_MESSAGE_TOKENS):
+            print("удалили контекст")
+            new_history = [
+                message for message in history if (message.role != Role.TOOL and not message.tool_calls)
+            ]
+            return new_history
+        else:
+            return history
+
+
+    def format_tool_messages(
+        self,
+        tool_messages: list[Message],
+    ) -> list[Message]:
+        """
+        Форматируем сообщения с tools, убираем вызовы, оставляем только роль и ответ, чтобы передать в answer_assistant.
+        Это нужно, чтобы не дать llm образец обращения к tool.
+        """
+
+
+    def search_assistant(
+        self,
+        # переписка до текущего вопроса
+        history: list[Message],
+        # текущий вопрос
+        current_turn: Message,
+        # текущие обращения к tools и ответы от tools
+        current_tool_messages: list[Message],
+    ) -> list[Message]:
+        """
+        Ассистент поиска по базе знаний с использованием tools.
+        Дает ответ на основании собранной информации
+        """
+
+        # системный промпт, добавляемый в начало контекста
+        system_message: Message = Message(
+            role=Role.SYSTEM,
+            content=self.prompts["system_prompt_search_assistant"],
+        )
+
+        context = [
+            system_message,
+            *history,
+            current_turn,
+            *current_tool_messages,
+        ]
+        
+        return context
+        
+
+    def answer_assistant(
+        self,
+        # переписка до текущего вопроса
+        history: list[Message],
+        # текущий вопрос
+        current_turn: Message,
+        # текущие обращения к tools и ответы от tools
+        current_tool_messages: list[Message],
+    ) -> list[Message]:
+        """
+        Ассистент для ответа по имеющимся данным. Не использует tools.
+        """
+        
+        # системный промпт, добавляемый в начало контекста
+        system_message: Message = Message(
+            role=Role.SYSTEM,
+            content=self.prompts["system_prompt_answer_assistant"],
+        )
+
+        context = [
+            system_message,
+            *history,
+            current_turn,
+            current_tool_messages
+        ]
+        
+        return context
+
+
     async def process_messages(
         self,
         messages: list[Message],
@@ -155,42 +236,13 @@ class Bot:
     ) -> AsyncGenerator[Message | Delta, None]:
         """Отдаёт события delta/reset для клиента и полные сообщения для записи в БД."""
         try:
-            # системный промпт, добавляемый в начало контекста
-            system_message = Message(
-                role=Role.SYSTEM,
-                content=self.prompts["system_ecumene_prompt"],
-            )
             # переписка до текущего вопроса
-            history = messages[:-1]
+            history = self.format_history(messages[:-1])
             # текущий вопрос
             current_turn = messages[-1]
-            # сообщение для включения режима Search после чистки контекста
-            assistant_message_after_clearing_history = Message(
-                role=Role.SYSTEM,
-                content=self.prompts["system_prompt_assistant_message_after_clearing_history"]
-            )
             # текущие обращения к tools и ответы от tools
             current_tool_messages: list[Message] = []
-            context = []
-
-            # Если история превышает MAX_MESSAGE_TOKENS, то чистим весь предыдущий контекст с tools
-            if (estimate_messages_tokens(history) > MAX_MESSAGE_TOKENS):
-                print("удалили контекст")
-                history = remove_oldest_tool_exchange(history)
-                # контекст без tools с переходом на Search
-                context = [
-                    system_message,
-                    *history,
-                    assistant_message_after_clearing_history,
-                    current_turn
-                ]
-            else:
-                # чистый контекст
-                context = [
-                    system_message,
-                    *history,
-                    current_turn
-                ]
+            context = self.search_assistant(history, current_turn, current_tool_messages)
 
             for i in range(max_steps + 1):
                 print("ИТЕРАЦИЯ: ", i)
@@ -202,26 +254,8 @@ class Bot:
                     print("превысили количество допустимых шагов")
                     # на последнем шаге не даем llm никаких инструментов
                     available_tools = {}
-                    # добавляем инструкцию к финальному шагу, что поиск завершен,
-                    # надо дать ответ по имеющимся данным
-                    end_of_tool_calls_message = [
-                        Message(
-                            role=Role.SYSTEM,
-                            content=self.prompts["system_prompt_end_of_tool_calls"],
-                        ),
-                        Message(
-                            role=Role.USER,
-                            content=current_turn.content,
-                        )
-                    ]
-
-                    context = [
-                        system_message,
-                        *history,
-                        current_turn,
-                        *current_tool_messages,
-                        *end_of_tool_calls_message
-                    ]
+                    formated_tool_messages = self.format_tool_messages(current_tool_messages)
+                    context = self.answer_assistant(history, current_turn, formated_tool_messages)
 
                 parts: list[str] = []
                 tool = None
