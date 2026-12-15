@@ -61,7 +61,7 @@ class Bot:
             self.prompts = yaml.safe_load(file)["prompts"]
 
         # в системный промпт добавим дерево заголовков базы знаний
-        self.prompts["system_ecumene_prompt"] = self.prompts["system_ecumene_prompt"].replace(
+        self.prompts["system_prompt_search_assistant"] = self.prompts["system_prompt_search_assistant"].replace(
             "{headings_tree}",
             headings_tree,
         )
@@ -158,16 +158,6 @@ class Bot:
             return history
 
 
-    def format_tool_messages(
-        self,
-        tool_messages: list[Message],
-    ) -> list[Message]:
-        """
-        Форматируем сообщения с tools, убираем вызовы, оставляем только роль и ответ, чтобы передать в answer_assistant.
-        Это нужно, чтобы не дать llm образец обращения к tool.
-        """
-
-
     def search_assistant(
         self,
         # переписка до текущего вопроса
@@ -183,13 +173,13 @@ class Bot:
         """
 
         # системный промпт, добавляемый в начало контекста
-        system_message: Message = Message(
+        initial_system_message: Message = Message(
             role=Role.SYSTEM,
             content=self.prompts["system_prompt_search_assistant"],
         )
 
         context = [
-            system_message,
+            initial_system_message,
             *history,
             current_turn,
             *current_tool_messages,
@@ -212,16 +202,24 @@ class Bot:
         """
         
         # системный промпт, добавляемый в начало контекста
-        system_message: Message = Message(
+        initial_system_message: Message = Message(
             role=Role.SYSTEM,
             content=self.prompts["system_prompt_answer_assistant"],
         )
+        
+        tool_result_str = "\n".join(message.content for message in current_tool_messages if message.content)
+        
+        # системный промпт с контентом из ответов tool
+        system_message_with_tool_result: Message = Message(
+            role=Role.SYSTEM,
+            content=f"Используй эту информацию, чтобы найти ответ на вопрос пользователя: {tool_result_str}",
+        )
 
         context = [
-            system_message,
+            initial_system_message,
             *history,
+            system_message_with_tool_result,
             current_turn,
-            current_tool_messages
         ]
         
         return context
@@ -254,8 +252,7 @@ class Bot:
                     print("превысили количество допустимых шагов")
                     # на последнем шаге не даем llm никаких инструментов
                     available_tools = {}
-                    formated_tool_messages = self.format_tool_messages(current_tool_messages)
-                    context = self.answer_assistant(history, current_turn, formated_tool_messages)
+                    context = self.answer_assistant(history, current_turn, current_tool_messages)
 
                 parts: list[str] = []
                 tool = None
