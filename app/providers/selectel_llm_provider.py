@@ -7,7 +7,7 @@ from typing import Any, get_type_hints
 from openai.types.chat import ChatCompletionToolParam
 from pydantic import ConfigDict, create_model
 
-from app.schemas import Message, Role, Tool
+from app.schemas import Message, Role, Tool, ToolCallError
 
 class SelectelLLMProvider:
     """
@@ -181,20 +181,27 @@ class SelectelLLMProvider:
         return response.choices[0].message.content
 
     def tool_to_assistant_message(self, tool: Tool) -> Message:
-        return Message(
-            role=Role.ASSISTANT,
-            content="",
-            tool_calls=[
-                {
-                    "id": tool.tool_call_id,
-                    "type": "function",
-                    "function": {
-                        "name": tool.tool_name,
-                        "arguments": json.dumps(
-                            tool.arguments,
-                            ensure_ascii=False,
-                        ),
+        try:
+            return Message(
+                role=Role.ASSISTANT,
+                content="",
+                tool_calls=[
+                    {
+                        "id": tool.tool_call_id,
+                        "type": "function",
+                        "function": {
+                            "name": tool.tool_name,
+                            "arguments": json.dumps(
+                                tool.arguments,
+                                ensure_ascii=False,
+                            ),
+                        },
                     },
-                },
-            ],
-        )
+                ],
+            )
+
+        except (TypeError, ValueError) as e:
+            raise ToolCallError(
+                "Не удалось сформировать вызов инструмента. "
+                "Проверь его название и корректность JSON-аргументов."
+            ) from e

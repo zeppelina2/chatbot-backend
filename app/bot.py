@@ -1,15 +1,17 @@
 import asyncio
 import hashlib
 import secrets
+import math
+import yaml
+import inspect
+import re
+
 from contextlib import aclosing
 from datetime import datetime, timedelta, timezone
-import math
-
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from uuid import UUID
 from collections.abc import AsyncGenerator
-import yaml
 
 from app.schemas import (
     MessageSchemaBD,
@@ -22,7 +24,8 @@ from app.schemas import (
     DialogueSchema,
     DialogueListSchema,
     Delta,
-    DeltaType
+    DeltaType,
+    ToolCallError
 )
 
 from app.tools.chunking_md_file import create_knowlege_library_from_markdown, ChunkPath, save_chunks
@@ -127,7 +130,7 @@ class Bot:
     def format_history(
         self,
         history: list[Message]
-    ) -> list[Message]:
+    ) -> tuple[list[Message], bool]:
         """
         Форматируем историю сообщений.
         Если история превышает MAX_MESSAGE_TOKENS, удаляем все сообщения/обращения tools.
@@ -153,9 +156,9 @@ class Bot:
             new_history = [
                 message for message in history if (message.role != Role.TOOL and not message.tool_calls)
             ]
-            return new_history
+            return new_history, True
         else:
-            return history
+            return history, False
 
 
     def search_assistant(
@@ -164,8 +167,8 @@ class Bot:
         history: list[Message],
         # текущий вопрос
         current_turn: Message,
-        # текущие обращения к tools и ответы от tools
-        current_tool_messages: list[Message],
+        # была ли почищена история?
+        is_history_cleaned: bool,
     ) -> list[Message]:
         """
         Ассистент поиска по базе знаний с использованием tools.
@@ -177,13 +180,21 @@ class Bot:
             role=Role.SYSTEM,
             content=self.prompts["system_prompt_search_assistant"],
         )
-
+        
+        system_message_after_clearing_history: Message = Message(
+            role=Role.SYSTEM,
+            content=self.prompts["system_prompt_history_without_tools"],
+        )
+        
         context = [
             initial_system_message,
             *history,
-            current_turn,
-            *current_tool_messages,
         ]
+        
+        if is_history_cleaned:
+            context.append(system_message_after_clearing_history)
+
+        context.append(current_turn)
         
         return context
         
@@ -228,39 +239,70 @@ class Bot:
     async def process_messages(
         self,
         messages: list[Message],
-        # максимальное количество обращений к инструментам
-        # (всего, не каждого по отдельности)
-        max_steps=6
+        max_steps: int = 10,
+        max_tool_retries: int = 2,
     ) -> AsyncGenerator[Message | Delta, None]:
         """Отдаёт события delta/reset для клиента и полные сообщения для записи в БД."""
+
         try:
-            # переписка до текущего вопроса
-            history = self.format_history(messages[:-1])
-            # текущий вопрос
+            # Переписка до текущего вопроса
+            history, is_history_cleaned = self.format_history(messages[:-1])
+
+            # Текущий вопрос
             current_turn = messages[-1]
-            # текущие обращения к tools и ответы от tools
+
+            # Успешные обращения к tools и ответы от tools
             current_tool_messages: list[Message] = []
-            context = self.search_assistant(history, current_turn, current_tool_messages)
+
+            context = self.search_assistant(
+                history,
+                current_turn,
+                is_history_cleaned
+            )
+
+            # Количество последовательных ошибок вызова инструмента
+            tool_errors = 0
+
+            # Принудительный переход к формированию ответа
+            force_final_step = False
+
+            # Временное системное сообщение об ошибке
+            tool_error_message: Message | None = None
 
             for i in range(max_steps + 1):
                 print("ИТЕРАЦИЯ: ", i)
 
-                is_final_step = i == max_steps
+                is_final_step = i == max_steps or force_final_step
                 available_tools = self.tools
 
                 if is_final_step:
-                    print("превысили количество допустимых шагов")
-                    # на последнем шаге не даем llm никаких инструментов
+                    print("Переходим к формированию итогового ответа")
+
                     available_tools = {}
-                    context = self.answer_assistant(history, current_turn, current_tool_messages)
+
+                    context = self.answer_assistant(
+                        history,
+                        current_turn,
+                        current_tool_messages,
+                    )
+
+                    tool_error_message = None
 
                 parts: list[str] = []
                 tool = None
 
-                # обращение к LLM
+                # Добавляем сообщение об ошибке только на время
+                # повторного обращения к LLM
+                request_context = (
+                    [*context, tool_error_message]
+                    if tool_error_message is not None
+                    else context
+                )
+
+                # Обращение к LLM
                 chunks = self.llm_provider.stream_completion_with_tools_async(
-                    context,
-                    available_tools
+                    request_context,
+                    available_tools,
                 )
 
                 async with aclosing(chunks):
@@ -269,38 +311,112 @@ class Bot:
                             tool = chunk
                         else:
                             parts.append(chunk)
-                            yield {"type": DeltaType.DELTA, "text": chunk}
+
+                            yield {
+                                "type": DeltaType.DELTA,
+                                "text": chunk,
+                            }
 
                 if tool is None:
-                    yield Message(role=Role.ASSISTANT, content="".join(parts))
+                    yield Message(
+                        role=Role.ASSISTANT,
+                        content="".join(parts),
+                    )
                     return
 
                 # Текст до вызова инструмента был черновиком этого шага
                 if parts:
                     yield {"type": DeltaType.RESET}
 
-                # формируем сообщение ассистента с вызовом инструмента
-                call = self.llm_provider.tool_to_assistant_message(tool)
-                print("tool_call: ", call)
+                # На финальном шаге вызовы инструментов запрещены
+                if is_final_step:
+                    raise RuntimeError(
+                        "LLM вернула вызов инструмента на финальном шаге."
+                    )
 
-                # обращаемся к инструменту
-                result = self.tools[tool.tool_name](**tool.arguments)
-                print("response.tool_name: ", tool.tool_name)
-                # формируем сообщение - ответ от tools
+                try:
+                    # Формируем сообщение ассистента с вызовом инструмента
+                    call = self.llm_provider.tool_to_assistant_message(tool)
+
+                    # Проверяем существование инструмента
+                    if (
+                        not isinstance(tool.tool_name, str)
+                        or tool.tool_name not in self.tools
+                    ):
+                        raise ToolCallError(
+                            "Указан неизвестный инструмент. "
+                            f"Доступные инструменты: {', '.join(self.tools)}."
+                        )
+
+                    # Проверяем структуру аргументов
+                    if not isinstance(tool.arguments, dict):
+                        raise ToolCallError(
+                            "Аргументы инструмента должны быть JSON-объектом."
+                        )
+
+                    tool_function = self.tools[tool.tool_name]
+
+                    # Проверяем соответствие аргументов сигнатуре функции
+                    try:
+                        inspect.signature(tool_function).bind(**tool.arguments)
+                    except TypeError as e:
+                        raise ToolCallError(
+                            f"Некорректные аргументы инструмента "
+                            f"{tool.tool_name}: {e}"
+                        ) from e
+
+                    # Обращаемся к инструменту
+                    result = tool_function(**tool.arguments)
+
+                    print("response.tool_name: ", tool.tool_name)
+
+                except (ToolCallError, re.error) as e:
+                    tool_errors += 1
+
+                    print(
+                        f"Ошибка вызова инструмента "
+                        f"({tool_errors}/{max_tool_retries + 1}): {e}"
+                    )
+
+                    # Исчерпаны попытки исправления
+                    if tool_errors > max_tool_retries:
+                        print(
+                            "Исчерпаны попытки исправления вызова инструмента"
+                        )
+
+                        force_final_step = True
+                        continue
+
+                    # Просим LLM исправить вызов инструмента
+                    tool_error_message = Message(
+                        role=Role.SYSTEM,
+                        content=self.prompts[
+                            "system_prompt_tool_error"
+                        ].format(error=str(e)),
+                    )
+
+                    continue
+
+                # Вызов инструмента выполнен успешно
+                tool_errors = 0
+                tool_error_message = None
+
+                # Формируем сообщение с ответом от инструмента
                 reply = Message(
-                    role=Role.TOOL, content=str(result), tool_call_id=tool.tool_call_id,
+                    role=Role.TOOL,
+                    content=str(result),
+                    tool_call_id=tool.tool_call_id,
                 )
+
                 current_tool_messages.extend([call, reply])
                 context.extend([call, reply])
-                # выбрасываем сообщение от LLM на запрос tool, оно будет
-                # записано в базу
+
+                # Записываем в БД только успешные вызовы
                 yield call
-                # выбрасываем сообщение - ответ от tools, оно будет записано в
-                # базу
                 yield reply
 
         except Exception as e:
-            raise Exception(f"Ошибка при запросе к LLM: {str(e)}") from e
+            raise Exception(f"Ошибка при запросе к LLM: {e}") from e
 
 
     # =================== CRUD =================== #

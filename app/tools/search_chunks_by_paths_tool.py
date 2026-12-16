@@ -1,20 +1,21 @@
 from typing import TypedDict
 
 from app.tools.chunking_md_file import ChunkPath, HEADING_FIELDS, KnowledgeLibrary, MarkdownChunk, path_key
+from app.schemas import ToolCallError
 
 
 MAX_TOTAL_CONTENT_LENGTH = 15000
 
 def _validate_path(path: ChunkPath) -> None:
     if not isinstance(path, dict) or not isinstance(path.get("fileName"), str):
-        raise ValueError("Каждый путь должен быть объектом со строковым fileName.")
+        raise ToolCallError("Каждый путь должен быть объектом со строковым fileName.")
     if type(path.get("part")) is not int or path["part"] < 1:
-        raise ValueError("Поле part должно быть целым числом от 1.")
+        raise ToolCallError("Поле part должно быть целым числом от 1.")
     for field, value in path.items():
         if field in ("fileName", "part"):
             continue
         if field not in HEADING_FIELDS or not isinstance(value, str):
-            raise ValueError(f"Недопустимое поле пути или значение: {field!r}.")
+            raise ToolCallError(f"Недопустимое поле пути или значение: {field!r}.")
 
 
 class ChunkSearchResult(TypedDict):
@@ -41,6 +42,12 @@ def search_chunks_by_paths(
     Чанки, не помещающиеся в оставшийся лимит, пропускаются.
     Содержимое чанков не обрезается.
     """
+
+    if not isinstance(paths, list):
+        raise ToolCallError(
+            "Аргумент paths должен быть массивом объектов путей."
+        )
+
     result: ChunkSearchResult = {
         "chunks": [],
         "skipped_paths": [],
