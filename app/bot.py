@@ -259,7 +259,9 @@ class Bot:
 
                 # обращение к LLM
                 chunks = self.llm_provider.stream_completion_with_tools_async(
-                    context, available_tools)
+                    context,
+                    available_tools
+                )
 
                 async with aclosing(chunks):
                     async for chunk in chunks:
@@ -273,28 +275,13 @@ class Bot:
                     yield Message(role=Role.ASSISTANT, content="".join(parts))
                     return
 
-                # на финальном шаге нет вызовов инструментов, не идем дальше
-                if is_final_step:
-                    # До вызова инструмента модель могла вывести черновик в чат
-                    if parts:
-                        yield {"type": DeltaType.RESET}
-
-                    text = (
-                        f"После {max_steps} шагов поиска на этапе подготовки ответа "
-                        f"провайдер вернул запрос инструмента «{
-                            tool.tool_name}». "
-                        "Лимит вызовов исчерпан."
-                    )
-                    yield {"type": DeltaType.DELTA, "text": text}
-                    yield Message(role=Role.ASSISTANT, content=text)
-                    return
-
                 # Текст до вызова инструмента был черновиком этого шага
                 if parts:
                     yield {"type": DeltaType.RESET}
 
                 # формируем сообщение ассистента с вызовом инструмента
                 call = self.llm_provider.tool_to_assistant_message(tool)
+                print("tool_call: ", call)
 
                 # обращаемся к инструменту
                 result = self.tools[tool.tool_name](**tool.arguments)
