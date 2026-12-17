@@ -1,6 +1,7 @@
 import re
 
 from app.tools.chunking_md_file import ChunkPath, HEADING_FIELDS, KnowledgeLibrary
+from app.schemas import ToolCallError
 
 
 def search_chunk_paths_by_word(
@@ -12,8 +13,8 @@ def search_chunk_paths_by_word(
 ) -> list[ChunkPath]:
     """
     Найти пути чанков по тексту или регулярному выражению.
-    
-    regex: непустое выражение имеет приоритет над search_str.
+    search_str: простой полнотекстовый поиск, не вставляй сюда регулярные выражения или сложные запросы.
+    regex: поиск по регулярному выражению, имеет приоритет над search_str.
     full_word: запрещает соседние буквы, цифры и подчёркивания.
     case_sensitive: включает учёт регистра.
 
@@ -21,6 +22,20 @@ def search_chunk_paths_by_word(
     Пустой запрос возвращает пустой список.
     Каждый найденный путь возвращается один раз.
     """
+
+    # Спрева проверим тип аргументов
+    if not isinstance(search_str, str):
+        raise ToolCallError("Аргумент search_str должен быть строкой.")
+
+    if not isinstance(regex, str):
+        raise ToolCallError("Аргумент regex должен быть строкой.")
+
+    if not isinstance(full_word, bool):
+        raise ToolCallError("Аргумент full_word должен быть boolean.")
+
+    if not isinstance(case_sensitive, bool):
+        raise ToolCallError("Аргумент case_sensitive должен быть boolean.")
+
 
     if regex:
         pattern = regex

@@ -111,3 +111,7 @@ class Delta():
     """Схема чанка из llm при стриминг аутпуте"""
     type: DeltaType
     text: str
+
+
+class ToolCallError(ValueError):
+    """Ошибка в описании или аргументах вызова инструмента."""

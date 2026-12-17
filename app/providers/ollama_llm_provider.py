@@ -5,8 +5,9 @@ from ollama import AsyncClient
 import yaml
 from uuid import uuid4
 import json
+from pydantic import ValidationError
 
-from app.schemas import Message, Role, Tool
+from app.schemas import Message, Role, Tool, ToolCallError
 
 
 class OllamaLLMProvider:
@@ -98,27 +99,58 @@ class OllamaLLMProvider:
         first_call = None
         finished = False
 
-        async with aclosing(stream): # асинхронный контекстный менеджер
+        try:
+            async with aclosing(stream): # асинхронный контекстный менеджер
             # aclosing(stream) закрывает поток ответа, полученный от self.async_client.chat(..., stream=True)
             # по сути aclosing заменяет try: ... finally: await stream.aclose() на следующий код
-            async for chunk in stream:
-                if chunk.message.tool_calls and first_call is None:
-                    first_call = chunk.message.tool_calls[0]
-                if chunk.message.content and first_call is None:
-                    yield chunk.message.content
-                if chunk.done:
-                    finished = True
-                    break
+                async for chunk in stream:
+                    if chunk.message.tool_calls and first_call is None:
+                        first_call = chunk.message.tool_calls[0]
+                    if chunk.message.content and first_call is None:
+                        yield chunk.message.content
+                    if chunk.done:
+                        finished = True
+                        break
+
+        except ValidationError as exc:
+            # SDK может проверить структуру вызова до выдачи очередного chunk.
+            if not all("tool_calls" in err["loc"] for err in exc.errors()):
+                raise
+            raise ToolCallError(
+                "Проверь имя инструмента и передай аргументы как JSON-объект."
+            ) from exc
 
         if not finished:
             raise RuntimeError("Поток Ollama завершился без финального события")
 
-        if first_call is not None:
-            yield Tool(
-                tool_name=first_call.function.name,
-                arguments=first_call.function.arguments,
-                tool_call_id=f"call_{uuid4().hex}",
-            )
+        if first_call is None:
+            return
+
+        name = first_call.function.name
+        arguments = first_call.function.arguments
+        call_id = f"call_{uuid4().hex}"
+
+        if not isinstance(name, str) or not name.strip():
+            raise ToolCallError("Укажи имя инструмента из списка доступных.")
+
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError as exc:
+                raise ToolCallError(
+                    f"Неверный JSON аргументов (строка {exc.lineno}, "
+                    f"столбец {exc.colno}). Передай один полный JSON-объект."
+                ) from exc
+
+        if not isinstance(arguments, dict):
+            raise ToolCallError("Аргументы должны быть JSON-объектом. Без аргументов передай {}.")
+
+        try:
+            tool = Tool(tool_name=name, arguments=arguments, tool_call_id=call_id)
+        except ValidationError as exc:
+            raise ToolCallError("Проверь имя и структуру аргументов по схеме.") from exc
+
+        yield tool
 
     # функция берет json и делает из него строку
     @staticmethod # это значит, что self не нужен
@@ -154,20 +186,27 @@ class OllamaLLMProvider:
 
 
     def tool_to_assistant_message(self, tool: Tool) -> Message:
-        return Message(
-            role=Role.ASSISTANT,
-            content="",
-            tool_calls=[
-                {
-                    "id": tool.tool_call_id,
-                    "type": "function",
-                    "function": {
-                        "name": tool.tool_name,
-                        "arguments": json.dumps(
-                            tool.arguments,
-                            ensure_ascii=False,
-                        ),
+        try:
+            return Message(
+                role=Role.ASSISTANT,
+                content="",
+                tool_calls=[
+                    {
+                        "id": tool.tool_call_id,
+                        "type": "function",
+                        "function": {
+                            "name": tool.tool_name,
+                            "arguments": json.dumps(
+                                tool.arguments,
+                                ensure_ascii=False,
+                            ),
+                        },
                     },
-                },
-            ],
-        )
+                ],
+            )
+
+        except (TypeError, ValueError) as e:
+            raise ToolCallError(
+                "Не удалось сформировать вызов инструмента. "
+                "Проверь его название и корректность JSON-аргументов."
+            ) from e
