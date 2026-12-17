@@ -257,7 +257,7 @@ class Bot:
             context = self.search_assistant(
                 history,
                 current_turn,
-                is_history_cleaned
+                is_history_cleaned,
             )
 
             # Количество последовательных ошибок вызова инструмента
@@ -277,15 +277,12 @@ class Bot:
 
                 if is_final_step:
                     print("Переходим к формированию итогового ответа")
-
                     available_tools = {}
-
                     context = self.answer_assistant(
                         history,
                         current_turn,
                         current_tool_messages,
                     )
-
                     tool_error_message = None
 
                 parts: list[str] = []
@@ -299,42 +296,44 @@ class Bot:
                     else context
                 )
 
-                # Обращение к LLM
-                chunks = self.llm_provider.stream_completion_with_tools_async(
-                    request_context,
-                    available_tools,
-                )
-
-                async with aclosing(chunks):
-                    async for chunk in chunks:
-                        if isinstance(chunk, Tool):
-                            tool = chunk
-                        else:
-                            parts.append(chunk)
-
-                            yield {
-                                "type": DeltaType.DELTA,
-                                "text": chunk,
-                            }
-
-                if tool is None:
-                    yield Message(
-                        role=Role.ASSISTANT,
-                        content="".join(parts),
-                    )
-                    return
-
-                # Текст до вызова инструмента был черновиком этого шага
-                if parts:
-                    yield {"type": DeltaType.RESET}
-
-                # На финальном шаге вызовы инструментов запрещены
-                if is_final_step:
-                    raise RuntimeError(
-                        "LLM вернула вызов инструмента на финальном шаге."
-                    )
-
                 try:
+                    # Обращение к LLM
+                    # Провайдер может выбросить ToolCallError при чтении потока,
+                    # ещё до того, как вернёт объект Tool.
+                    chunks = self.llm_provider.stream_completion_with_tools_async(
+                        request_context,
+                        available_tools,
+                    )
+
+                    async with aclosing(chunks):
+                        async for chunk in chunks:
+                            if isinstance(chunk, Tool):
+                                tool = chunk
+                            else:
+                                parts.append(chunk)
+                                yield {
+                                    "type": DeltaType.DELTA,
+                                    "text": chunk,
+                                }
+
+                    if tool is None:
+                        yield Message(
+                            role=Role.ASSISTANT,
+                            content="".join(parts),
+                        )
+                        return
+
+                    # Черновик уже сброшен, повторный RESET в except не нужен.
+                    if parts:
+                        parts.clear()
+                        yield {"type": DeltaType.RESET}
+
+                    # На финальном шаге вызовы инструментов запрещены
+                    if is_final_step:
+                        raise RuntimeError(
+                            "LLM вернула вызов инструмента на финальном шаге."
+                        )
+
                     # Формируем сообщение ассистента с вызовом инструмента
                     call = self.llm_provider.tool_to_assistant_message(tool)
 
@@ -367,12 +366,21 @@ class Bot:
 
                     # Обращаемся к инструменту
                     result = tool_function(**tool.arguments)
-
                     print("response.tool_name: ", tool.tool_name)
 
                 except (ToolCallError, re.error) as e:
-                    tool_errors += 1
+                    # Если ошибка возникла во время стрима, черновик ещё виден.
+                    if parts:
+                        yield {"type": DeltaType.RESET}
 
+                    # На финальном шаге инструменты отключены и повторять
+                    # запрос на исправление вызова уже нельзя.
+                    if is_final_step:
+                        raise RuntimeError(
+                            "Некорректный вызов инструмента на финальном шаге."
+                        ) from e
+
+                    tool_errors += 1
                     print(
                         f"Ошибка вызова инструмента "
                         f"({tool_errors}/{max_tool_retries + 1}): {e}"
@@ -380,20 +388,19 @@ class Bot:
 
                     # Исчерпаны попытки исправления
                     if tool_errors > max_tool_retries:
-                        print(
-                            "Исчерпаны попытки исправления вызова инструмента"
-                        )
-
+                        print("Исчерпаны попытки исправления вызова инструмента")
                         force_final_step = True
                         continue
 
                     # Просим LLM исправить вызов инструмента
-                    tool_error_message = Message(
-                        role=Role.SYSTEM,
-                        content=self.prompts[
-                            "system_prompt_tool_error"
-                        ].format(error=str(e)),
-                    )
+                    # Если остался только финальный шаг, промпт уже не понадобится.
+                    if i + 1 < max_steps:
+                        tool_error_message = Message(
+                            role=Role.SYSTEM,
+                            content=self.prompts[
+                                "system_prompt_tool_error"
+                            ].format(error=str(e)),
+                        )
 
                     continue
 

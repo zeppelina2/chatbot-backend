@@ -5,7 +5,7 @@ import json
 from collections.abc import AsyncGenerator, Callable
 from typing import Any, get_type_hints
 from openai.types.chat import ChatCompletionToolParam
-from pydantic import ConfigDict, create_model
+from pydantic import ConfigDict, ValidationError, create_model
 
 from app.schemas import Message, Role, Tool, ToolCallError
 
@@ -138,14 +138,29 @@ class SelectelLLMProvider:
             raise RuntimeError(f"Selectel прервал генерацию: {finish_reason}")
         if not has_tool_call and finish_reason == "stop":
             return
-        if not call_id or not tool_name:
-            raise ValueError("В ответе Selectel отсутствует ID или имя инструмента")
+        # Аргументы могут быть разбиты между несколькими событиями.
+        if not tool_name.strip():
+            raise ToolCallError("Укажи имя инструмента из списка доступных.")
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise ToolCallError("Вызов пришёл без идентификатора. Создай вызов заново.")
 
-        arguments = json.loads("".join(argument_parts))
+        try:
+            arguments = json.loads("".join(argument_parts))
+        except json.JSONDecodeError as exc:
+            raise ToolCallError(
+                f"Неверный JSON аргументов (строка {exc.lineno}, "
+                f"столбец {exc.colno}). Передай один полный JSON-объект."
+            ) from exc
+
         if not isinstance(arguments, dict):
-            raise ValueError("Аргументы инструмента должны быть JSON-объектом")
+            raise ToolCallError("Аргументы должны быть JSON-объектом. Без аргументов передай {}.")
 
-        yield Tool(tool_name=tool_name, arguments=arguments, tool_call_id=call_id)
+        try:
+            tool = Tool(tool_name=tool_name, arguments=arguments, tool_call_id=call_id)
+        except ValidationError as exc:
+            raise ToolCallError("Проверь имя и структуру аргументов по схеме.") from exc
+
+        yield tool
 
     @staticmethod
     def tool_to_str(tool: Tool) -> str:
