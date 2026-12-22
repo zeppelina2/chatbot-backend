@@ -33,10 +33,12 @@ from app.tools.search_chunks_by_paths_tool import search_chunks_by_paths, ChunkS
 from app.tools.search_paths_by_word_tool import search_chunk_paths_by_word
 
 
-TOKEN_LENGTH = 3  # эвристическая прикидка, сколько в токене символов.
-# лимит контекста сообщений в токенах. за токен эвристически считаем
-# TOKEN_LENGTH символа
-MAX_MESSAGE_TOKENS = 15000
+# Оценка входных сообщений. Запас на схемы tools, шаблон и ответ
+# оставляем за пределами MAX_CONTEXT_TOKENS.
+TOKEN_LENGTH = 3 # эвристическая прикидка, сколько в токене символов
+MAX_MESSAGE_TOKENS = 38_000  # предыдущая переписка
+MAX_CONTEXT_TOKENS = 80_000  # весь запрос к модели
+
 SESSION_TTL = timedelta(days=7)
 _password_hasher = PasswordHasher()
 _dummy_password_hash = _password_hasher.hash(secrets.token_urlsafe(32))
@@ -49,6 +51,23 @@ def _session_digest(token: str) -> str:
 def estimate_text_tokens(text: str) -> int:
     """Оценить число токенов из эвристического расчёта: один токен на TOKEN_LENGTH символа"""
     return math.ceil(len(text) / TOKEN_LENGTH)
+
+
+def estimate_messages_tokens(messages: list[Message]) -> int:
+    """Оценить количество токенов в списке сообщений"""
+
+    token_len = 0
+
+    for message in messages:
+        token_len += estimate_text_tokens(message.content or "")
+
+        if message.tool_calls:
+            tool_calls_json = message.model_dump_json(
+                include={"tool_calls"}
+            )
+            token_len += estimate_text_tokens(tool_calls_json)
+
+    return token_len
 
 
 class Bot:
@@ -129,36 +148,80 @@ class Bot:
 
     def format_history(
         self,
-        history: list[Message]
+        history: list[Message],
+        budget: int = MAX_MESSAGE_TOKENS,
     ) -> tuple[list[Message], bool]:
         """
-        Форматируем историю сообщений.
-        Если история превышает MAX_MESSAGE_TOKENS, удаляем все сообщения/обращения tools.
-        
-        todo на будущее: если контекст превышен, даже если удалить tools, то надо что-то делать с сообщениями пользователь/ассистент
+        Сокращаем историю диалога в пределах бюджета токенов.
+
+        1. Удаляем группы инструментов из старых ходов диалога.
+        2. Сохраняем последний ход с инструментами целиком.
+        Важно: сохраняем именно последнее вхождение с tools,
+        а не последнее вхождение сообщений.
+        У последней пары сообщений user-assistant может
+        не быть обращения к tools.
+        3. При необходимости удаляем старые ходы целиком.
         """
 
-        token_len = 0
+        total = estimate_messages_tokens(history)
 
-        # Оценим число токенов списка сообщений
-        for message in history:
-            token_len += estimate_text_tokens(message.content or "")
-
-            if (message.tool_calls):
-                # преващаем tool_calls в JSON строку, включая имена инструментов и
-                # их аргументы
-                tool_calls_json = message.model_dump_json(include={"tool_calls"})
-                token_len += estimate_text_tokens(tool_calls_json)
-
-        # удаляем ненужные сообщения при превышении контекста
-        if (token_len > MAX_MESSAGE_TOKENS):
-            print("удалили контекст")
-            new_history = [
-                message for message in history if (message.role != Role.TOOL and not message.tool_calls)
-            ]
-            return new_history, True
-        else:
+        # Если история помещается, ничего не меняем.
+        if total <= budget:
             return history, False
+
+        # Разбиваем историю на группы по сообщениям пользователя.
+        turns: list[list[Message]] = []
+        last_tool_turn_index: int | None = None
+
+        for message in history:
+            if not turns or message.role == Role.USER:
+                turns.append([])
+
+            turns[-1].append(message)
+
+            # Запоминаем индекс последней группы с инструментами.
+            if message.tool_calls or message.role == Role.TOOL:
+                last_tool_turn_index = len(turns) - 1
+
+        # Удаляем группы инструментов, начиная с самых старых.
+        # Последнюю группу с инструментами не трогаем.
+        for i, turn in enumerate(turns):
+            if total <= budget or i == last_tool_turn_index:
+                break
+
+            dialogue = [
+                m for m in turn
+                if m.role != Role.TOOL and not m.tool_calls
+            ]
+
+            total -= (
+                estimate_messages_tokens(turn)
+                - estimate_messages_tokens(dialogue)
+            )
+
+            turns[i] = dialogue
+
+        # Если места всё ещё недостаточно, удаляем старые
+        # ходы диалога целиком, сохраняя последний с инструментами.
+        for i, turn in enumerate(turns):
+            if total <= budget:
+                break
+
+            if i == last_tool_turn_index:
+                continue
+
+            total -= estimate_messages_tokens(turn)
+            turns[i] = []
+
+        # Преобразуем список групп обратно в список сообщений.
+        result = [m for turn in turns for m in turn]
+
+        print(
+            f"Окно истории: оставлено {len(result)} из {len(history)} сообщений. "
+            f"Контекст истории ≈ {total} токенов при бюджете {budget}"
+        )
+
+        return result, len(result) != len(history)
 
 
     def search_assistant(
@@ -218,14 +281,43 @@ class Bot:
             content=self.prompts["system_prompt_answer_assistant"],
         )
         
-        tool_result_str = "\n".join(message.content for message in current_tool_messages if message.content)
-        
+        # Успешные вызовы записаны парами [call, reply]. В итоговый
+        # запрос включаем только тексты ответов, начиная с самых свежих.
+        prefix = "Используй эту информацию, чтобы найти ответ на вопрос пользователя: "
+        remaining = MAX_CONTEXT_TOKENS - estimate_messages_tokens(
+            [initial_system_message, current_turn]
+        )
+        chars = remaining * TOKEN_LENGTH - len(prefix)
+        if chars < 0:
+            raise ValueError("Вопрос и инструкции для ответа превышают лимит контекста.")
+
+        results: list[str] = []
+        for message in reversed(current_tool_messages):
+            if message.role != Role.TOOL or not message.content:
+                continue
+            cost = len(message.content) + int(bool(results))  # разделитель
+            if cost > chars:
+                if not results:
+                    marker = "\n[Результат инструмента сокращён]"
+                    if chars <= len(marker):
+                        raise ValueError("Для результатов поиска нет места. Сократи вопрос.")
+                    results.append(message.content[:chars - len(marker)] + marker)
+                print("Окно ответа: часть результатов поиска не поместилась")
+                break
+            results.append(message.content)
+            chars -= cost
+
+        tool_result_str = "\n".join(reversed(results))
+
         # системный промпт с контентом из ответов tool
         system_message_with_tool_result: Message = Message(
             role=Role.SYSTEM,
-            content=f"Используй эту информацию, чтобы найти ответ на вопрос пользователя: {tool_result_str}",
+            content=prefix + tool_result_str,
         )
 
+        history, _ = self.format_history(
+            history, remaining - estimate_messages_tokens([system_message_with_tool_result])
+        )
         context = [
             initial_system_message,
             *history,
@@ -245,6 +337,9 @@ class Bot:
         """Отдаёт события delta/reset для клиента и полные сообщения для записи в БД."""
 
         try:
+            if not messages:
+                raise ValueError("Отсутствует вопрос пользователя.")
+
             # Переписка до текущего вопроса
             history, is_history_cleaned = self.format_history(messages[:-1])
 
@@ -254,11 +349,8 @@ class Bot:
             # Успешные обращения к tools и ответы от tools
             current_tool_messages: list[Message] = []
 
-            context = self.search_assistant(
-                history,
-                current_turn,
-                is_history_cleaned,
-            )
+            if current_turn.role != Role.USER:
+                raise ValueError("Последнее сообщение должно быть вопросом пользователя.")
 
             # Количество последовательных ошибок вызова инструмента
             tool_errors = 0
@@ -273,28 +365,57 @@ class Bot:
                 print("ИТЕРАЦИЯ: ", i)
 
                 is_final_step = i == max_steps or force_final_step
-                available_tools = self.tools
+                if not is_final_step:
+                    # Расчёт включает временную подсказку для повторной попытки.
+                    tail = current_tool_messages.copy()
+                    if tool_error_message is not None:
+                        tail.append(tool_error_message)
+
+                    # При первой очистке добавляется системная подсказка.
+                    # Пересчитываем доступное место с учётом этой подсказки.
+                    for _ in range(2):
+                        base = self.search_assistant([], current_turn, is_history_cleaned)
+                        remaining = MAX_CONTEXT_TOKENS - estimate_messages_tokens(base + tail)
+
+                        if remaining < 0:
+                            break
+
+                        history, cleaned = self.format_history(history, remaining)
+
+                        if is_history_cleaned or not cleaned:
+                            break
+
+                        is_history_cleaned = True
+
+                    if remaining < 0:
+                        if not current_tool_messages:
+                            raise ValueError("Вопрос и инструкции поиска превышают лимит контекста.")
+                        print("Бюджет поиска исчерпан, завершаем поиск")
+                        is_final_step = True
+                    else:
+                        request_context = self.search_assistant(
+                            history, current_turn, is_history_cleaned
+                        ) + tail
 
                 if is_final_step:
                     print("Переходим к формированию итогового ответа")
-                    available_tools = {}
-                    context = self.answer_assistant(
-                        history,
-                        current_turn,
-                        current_tool_messages,
+                    request_context = self.answer_assistant(
+                        history, current_turn, current_tool_messages,
                     )
-                    tool_error_message = None
 
+                available_tools = {} if is_final_step else self.tools
                 parts: list[str] = []
                 tool = None
+                context_tokens = estimate_messages_tokens(request_context)
+                if context_tokens > MAX_CONTEXT_TOKENS:
+                    raise ValueError("Превышен лимит входных сообщений LLM.")
 
-                # Добавляем сообщение об ошибке только на время
-                # повторного обращения к LLM
-                request_context = (
-                    [*context, tool_error_message]
-                    if tool_error_message is not None
-                    else context
-                )
+                # print(
+                #     f"Контекст ≈ {context_tokens} токенов | "
+                #     f"Сообщений: {len(request_context)} | "
+                #     f"Текущий вопрос присутствует: "
+                #     f"{any(m is current_turn and m.role == Role.USER for m in request_context)}"
+                # )
 
                 try:
                     # Обращение к LLM
@@ -416,7 +537,6 @@ class Bot:
                 )
 
                 current_tool_messages.extend([call, reply])
-                context.extend([call, reply])
 
                 # Записываем в БД только успешные вызовы
                 yield call
