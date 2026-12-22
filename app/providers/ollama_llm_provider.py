@@ -95,6 +95,9 @@ class OllamaLLMProvider:
             tools=list(tools.values()),
             stream=True,
             think=False,
+            options={
+                "num_ctx": 98304,
+            },
         )
         first_call = None
         finished = False
@@ -109,6 +112,14 @@ class OllamaLLMProvider:
                     if chunk.message.content and first_call is None:
                         yield chunk.message.content
                     if chunk.done:
+                        # print(
+                        #     f"Ollama prompt tokens: {chunk.prompt_eval_count}\n"
+                        #     f"Загрузка модели: {(chunk.load_duration or 0) / 1e9:.2f} сек.\n"
+                        #     f"Обработка контекста: {(chunk.prompt_eval_duration or 0) / 1e9:.2f} сек.\n"
+                        #     f"Генерация ответа: {(chunk.eval_duration or 0) / 1e9:.2f} сек.\n"
+                        #     f"Общее время: {(chunk.total_duration or 0) / 1e9:.2f} сек."
+                        # )
+
                         finished = True
                         break
 

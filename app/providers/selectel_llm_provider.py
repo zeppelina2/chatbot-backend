@@ -85,7 +85,7 @@ class SelectelLLMProvider:
         tools: dict[str, Callable[..., Any]],
     ) -> AsyncGenerator[str | Tool, None]:
         """Отдаёт фрагменты текста и один собранный вызов инструмента."""
-        print("используется selectel")
+        # print("используется selectel")
         tool_options: dict[str, Any] = {}
         if tools:
             tool_options = {
