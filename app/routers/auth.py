@@ -4,9 +4,10 @@ from uuid import UUID
 from fastapi.security import APIKeyCookie
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import BaseModel, Field, SecretStr, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 
 from app.bot import SESSION_TTL
+from app.schemas import UserRole
 from app.providers.init_providers import BOT
 
 
@@ -25,12 +26,14 @@ class LoginRequest(BaseModel):
 
 
 class RegisterRequest(LoginRequest):
-    password: SecretStr = Field(min_length=5, max_length=256)
+    # Публичная регистрация принимает только логин и пароль.
+    model_config = ConfigDict(extra="forbid")
 
 
 class AuthUser(BaseModel):
     user_id: UUID
     username: str
+    role: UserRole
 
 
 class CurrentSession(AuthUser):
@@ -55,6 +58,31 @@ async def get_current_session(token: SessionCookie) -> CurrentSession:
     return CurrentSession(**session)
 
 
+SessionDep = Annotated[CurrentSession, Depends(get_current_session)]
+
+
+async def require_admin(session: SessionDep) -> CurrentSession:
+    """Разрешить доступ только администраторам."""
+    if session.role != UserRole.ADMIN:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Недостаточно прав")
+
+    return session
+
+
+AdminDep = Annotated[CurrentSession, Depends(require_admin)]
+
+
+async def require_trusted_user(session: SessionDep) -> CurrentSession:
+    """Разрешить доступ только доверенным пользователям."""
+    if session.role != UserRole.ADMIN and session.role != UserRole.USER:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Недостаточно прав")
+
+    return session
+
+
+TrustedUserDep = Annotated[CurrentSession, Depends(require_trusted_user)]
+
+
 @router.post("/register", response_model=AuthUser, status_code=status.HTTP_201_CREATED)
 async def register(data: RegisterRequest):
     """Регистрация пользователя"""
@@ -64,7 +92,7 @@ async def register(data: RegisterRequest):
     if user_id is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "Этот логин уже занят")
 
-    return AuthUser(user_id=user_id, username=data.username)
+    return AuthUser(user_id=user_id, username=data.username, role=UserRole.GUEST)
 
 
 @router.post("/login", status_code=status.HTTP_204_NO_CONTENT)
@@ -97,8 +125,8 @@ async def logout(token: SessionCookie) -> Response:
 
 
 @router.get("/user", response_model=AuthUser)
-async def user(response: Response, session: Annotated[CurrentSession, Depends(get_current_session)]):
+async def user(response: Response, session: SessionDep):
     """Получение данных пользователя"""
 
     response.headers["Cache-Control"] = "no-store"
-    return AuthUser(user_id=session.user_id, username=session.username)
+    return AuthUser(user_id=session.user_id, username=session.username, role=session.role)

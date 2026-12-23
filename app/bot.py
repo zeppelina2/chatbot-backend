@@ -19,6 +19,7 @@ from app.schemas import (
     Message,
     DeleteMessageListSchema,
     Role,
+    UserRole,
     Tool,
     DialogueWithMessagesSchema,
     DialogueSchema,
@@ -641,3 +642,20 @@ class Bot:
 
     async def logout_user(self, token: str) -> None:
         await self.db_provider.revoke_auth_session(_session_digest(token))
+
+    async def get_users(self) -> list[dict]:
+        return await self.db_provider.get_users()
+
+    async def create_user(
+        self, admin_id: UUID, username: str, password: str, role: UserRole
+    ) -> dict:
+        password_hash = await asyncio.to_thread(_password_hasher.hash, password)
+        return await self.db_provider.create_user(admin_id, username, password_hash, role)
+
+    async def change_user_role(
+        self, admin_id: UUID, user_id: UUID, role: UserRole
+    ) -> dict:
+        return await self.db_provider.change_user_role(admin_id, user_id, role)
+
+    async def delete_user(self, admin_id: UUID, user_id: UUID) -> None:
+        await self.db_provider.delete_user(admin_id, user_id)

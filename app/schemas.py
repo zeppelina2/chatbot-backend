@@ -5,6 +5,13 @@ from enum import Enum
 from typing import Any, Dict
 
 
+class UserRole(str, Enum):
+    """Роль учётной записи Магнуса."""
+    GUEST = "guest"
+    USER = "user"
+    ADMIN = "admin"
+
+
 class Role(str, Enum):
     """
         Роли создателя сообщения.

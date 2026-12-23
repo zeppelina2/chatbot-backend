@@ -15,6 +15,7 @@ from app.schemas import (
     MessageSchemaBD,
     MessageListSchema,
     DeleteMessageListSchema,
+    UserRole,
     Role
 )
 
@@ -106,6 +107,15 @@ class PostgresDBProvider:
         """Создать диалог по user_id"""
 
         async with self.SessionLocal() as session:
+            # Синхронизируем создание диалога с удалением аккаунта.
+            owner = await session.scalar(
+                select(UserPSQL.user_id).where(UserPSQL.user_id == user_id)
+                # блокирует выбранные строки в базе до commit() или rollback(),
+                # защищая данные от гонок при параллельных изменениях
+                .with_for_update(read=True, key_share=True)
+            )
+            if owner is None:
+                raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Требуется вход")
             chat_id = uuid4()
             dialogue = DialoguePSQL(
                 chat_id=chat_id,
@@ -428,7 +438,12 @@ class PostgresDBProvider:
 
         async with self.SessionLocal() as db:
             statement = (
-                select(AuthSessionPSQL.session_id, UserPSQL.user_id, UserPSQL.username)
+                select(
+                    AuthSessionPSQL.session_id,
+                    UserPSQL.user_id,
+                    UserPSQL.username,
+                    UserPSQL.role,
+                )
                 .join(UserPSQL, UserPSQL.user_id == AuthSessionPSQL.user_id)
                 .where(
                     AuthSessionPSQL.token_hash == token_hash,
@@ -446,3 +461,75 @@ class PostgresDBProvider:
             await db.execute(
                 delete(AuthSessionPSQL).where(AuthSessionPSQL.token_hash == token_hash)
             )
+
+    # Управление пользователями
+    async def get_users(self) -> list[dict]:
+        async with self.SessionLocal() as db:
+            rows = await db.execute(
+                select(UserPSQL.user_id, UserPSQL.username, UserPSQL.role)
+                .order_by(UserPSQL.username)
+            )
+            return [dict(row) for row in rows.mappings()]
+
+    @staticmethod
+    async def _lock_users_for_admin(
+        db: AsyncSession, admin_id: UUID, user_id: UUID
+    ) -> dict[UUID, UserRole]:
+        """Блокируем администраторов и целевую запись в одном порядке до commit."""
+        rows = await db.execute(
+            select(UserPSQL.user_id, UserPSQL.role)
+            .where((UserPSQL.role == UserRole.ADMIN) | (UserPSQL.user_id == user_id))
+            .order_by(UserPSQL.user_id)
+            .with_for_update()
+        )
+        roles = {row.user_id: row.role for row in rows}
+        # Пока запрос ждал блокировку, инициатор мог потерять права.
+        if roles.get(admin_id) != UserRole.ADMIN:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Недостаточно прав")
+        if user_id not in roles:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Пользователь не найден")
+        return roles
+
+    async def create_user(
+        self, admin_id: UUID, username: str, password_hash: str, role: UserRole
+    ) -> dict:
+        async with self.SessionLocal.begin() as db:
+            await self._lock_users_for_admin(db, admin_id, admin_id)
+            result = await db.execute(
+                insert(UserPSQL)
+                .values(username=username, password_hash=password_hash, role=role)
+                .on_conflict_do_nothing(index_elements=[UserPSQL.username])
+                .returning(UserPSQL.user_id, UserPSQL.username, UserPSQL.role)
+            )
+            row = result.mappings().one_or_none()
+            if row is None:
+                raise HTTPException(status.HTTP_409_CONFLICT, "Этот логин уже занят")
+            return dict(row)
+
+    async def change_user_role(
+        self, admin_id: UUID, user_id: UUID, role: UserRole
+    ) -> dict:
+        async with self.SessionLocal.begin() as db:
+            roles = await self._lock_users_for_admin(db, admin_id, user_id)
+            if roles[user_id] == UserRole.ADMIN and role != UserRole.ADMIN:
+                if sum(r == UserRole.ADMIN for r in roles.values()) == 1:
+                    raise HTTPException(
+                        status.HTTP_409_CONFLICT,
+                        "Нельзя понизить роль последнего администратора",
+                    )
+            result = await db.execute(
+                update(UserPSQL).where(UserPSQL.user_id == user_id)
+                .values(role=role)
+                .returning(UserPSQL.user_id, UserPSQL.username, UserPSQL.role)
+            )
+            return dict(result.mappings().one())
+
+    async def delete_user(self, admin_id: UUID, user_id: UUID) -> None:
+        async with self.SessionLocal.begin() as db:
+            await self._lock_users_for_admin(db, admin_id, user_id)
+            # Инициатор остаётся администратором, поэтому последний не исчезнет.
+            if admin_id == user_id:
+                raise HTTPException(status.HTTP_409_CONFLICT, "Нельзя удалить свой аккаунт")
+            await db.execute(delete(DialoguePSQL).where(DialoguePSQL.user_id == user_id))
+            # auth_sessions удаляются по ON DELETE CASCADE.
+            await db.execute(delete(UserPSQL).where(UserPSQL.user_id == user_id))
