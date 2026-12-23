@@ -23,6 +23,7 @@ class ChangeRoleRequest(BaseModel):
 
 @router.get("", response_model=list[AuthUser], summary="Список пользователей")
 async def get_users(session: AdminDep, response: Response):
+    # запрещает браузеру и промежуточным HTTP-кешам сохранять ответ сервера для последующего использования
     response.headers["Cache-Control"] = "no-store"
     return await BOT.get_users()
 

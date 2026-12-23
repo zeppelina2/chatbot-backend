@@ -7,7 +7,7 @@ import uvicorn
 load_dotenv()
 
 from app.providers.init_providers import DATABASE
-from app.routers import dialogues, messages, llm, auth
+from app.routers import dialogues, messages, llm, auth, users
 
 # создаем базу или берем существующую, запустится при старте
 @asynccontextmanager
@@ -38,6 +38,7 @@ app.include_router(auth.router, prefix="/api", tags=["auth"])
 app.include_router(dialogues.router, prefix="/api", tags=["dialogues"])
 app.include_router(messages.router, prefix="/api", tags=["messages"])
 app.include_router(llm.router, prefix="/api", tags=["llm"])
+app.include_router(users.router, prefix="/api", tags=["users"])
 
 @app.get("/health", tags=["system"])
 async def health_check():
