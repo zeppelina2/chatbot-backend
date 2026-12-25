@@ -4,6 +4,7 @@ from fastapi import APIRouter, Response, status
 from pydantic import BaseModel, ConfigDict
 
 from app.providers.init_providers import BOT
+from app.quotas import GuestSummary
 from app.schemas import UserRole
 from .auth import AdminDep, AuthUser, RegisterRequest
 
@@ -55,3 +56,9 @@ async def delete_user(user_id: UUID, session: AdminDep):
     """Удалять собственный аккаунт запрещено."""
     await BOT.delete_user(session.user_id, user_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/usage", response_model=GuestSummary, summary="Общая гостевая квота на сегодня")
+async def usage(session: AdminDep, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return await BOT.get_guest_usage()

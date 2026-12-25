@@ -610,6 +610,15 @@ class Bot:
         edit_dialogue = await self.db_provider.change_dialogue_name(chat_id, name, user_id=user_id)
         return edit_dialogue
 
+    async def get_usage(self, user_id: UUID):
+        return await self.db_provider.get_usage(user_id)
+
+    async def get_guest_usage(self):
+        return await self.db_provider.get_guest_usage()
+
+    async def title_source(self, chat_id: UUID, user_id: UUID, message: str) -> str:
+        return await self.db_provider.title_source(chat_id, user_id, message)
+
     async def generate_dialogue_name(self, message: str) -> str:
         return await self.llm_provider.generate_dialogue_name_async(message)
 
@@ -642,6 +651,7 @@ class Bot:
 
     async def logout_user(self, token: str) -> None:
         await self.db_provider.revoke_auth_session(_session_digest(token))
+
 
     async def get_users(self) -> list[dict]:
         return await self.db_provider.get_users()

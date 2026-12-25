@@ -21,6 +21,7 @@ from app.schemas import (
 
 # импорты моделей
 from app.models import Base, DialoguePSQL
+from app import quotas
 
 
 class PostgresDBProvider:
@@ -275,9 +276,14 @@ class PostgresDBProvider:
         *,
         user_id: UUID,
     ) -> MessageSchemaBD:
-        """Создать сообщение в диалоге с chat_id"""
+        """Лимит и вопрос фиксируются вместе до первого обращения к LLM."""
+        is_question = message_data.role == Role.USER
+        if is_question and not message_data.content.strip():
+            raise HTTPException(422, "Сообщение не может быть пустым")
 
-        async with self.SessionLocal() as session:
+        async with self.SessionLocal.begin() as session:
+            # Сначала пользователь, затем диалог - как при удалении аккаунта
+            role = await quotas.current_role(session, user_id) if is_question else None
             result = await session.execute(
                 select(DialoguePSQL.messages)
                 .where(
@@ -312,6 +318,8 @@ class PostgresDBProvider:
             if message_data.tool_call_id:
                 new_message["tool_call_id"] = message_data.tool_call_id
 
+            if is_question and role not in (UserRole.USER, UserRole.ADMIN):
+                await quotas.charge_guest(session, user_id)
             messages.append(new_message)
             
             await session.execute(
@@ -327,9 +335,41 @@ class PostgresDBProvider:
                 )
             )
 
-            await session.commit()
-
             return MessageSchemaBD.model_validate(new_message)
+
+    async def get_usage(self, user_id: UUID) -> quotas.Usage:
+        async with self.SessionLocal() as db:
+            return await quotas.read_usage(db, user_id)
+
+    async def get_guest_usage(self) -> quotas.GuestSummary:
+        async with self.SessionLocal() as db:
+            return await quotas.read_total(db)
+
+    async def title_source(self, chat_id: UUID, user_id: UUID, message: str) -> str:
+        async with self.SessionLocal.begin() as db:
+            role = await quotas.current_role(db, user_id)
+            # Блокируем запись до фиксации флага, затем освобождаем до вызова LLM.
+            dialogue = await db.scalar(
+                select(DialoguePSQL).where(
+                    DialoguePSQL.chat_id == chat_id,
+                    DialoguePSQL.user_id == user_id,
+                    DialoguePSQL.active.is_(True),
+                ).with_for_update()
+            )
+            if dialogue is None:
+                raise HTTPException(404, "Диалог не найден")
+            if role in (UserRole.USER, UserRole.ADMIN):
+                return message
+
+            if dialogue.title_generation_used:
+                raise HTTPException(409, "Попытка генерации названия уже использована")
+
+            for item in dialogue.messages:
+                if item.get("role") == Role.USER and item.get("content", "").strip():
+                    dialogue.title_generation_used = True
+                    return item["content"]
+
+            raise HTTPException(409, "Сначала отправьте сообщение в этот диалог")
 
 
     async def delete_message_list(

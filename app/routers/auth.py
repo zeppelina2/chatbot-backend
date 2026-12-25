@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 from app.bot import SESSION_TTL
 from app.schemas import UserRole
 from app.providers.init_providers import BOT
+from app.quotas import Usage
 
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -130,3 +131,10 @@ async def user(response: Response, session: SessionDep):
 
     response.headers["Cache-Control"] = "no-store"
     return AuthUser(user_id=session.user_id, username=session.username, role=session.role)
+
+
+@router.get("/usage", response_model=Usage, summary="Моя квота на сегодня")
+async def usage(session: SessionDep, response: Response):
+    """Дневные лимиты на сообщения от пользователей"""
+    response.headers["Cache-Control"] = "no-store"
+    return await BOT.get_usage(session.user_id)

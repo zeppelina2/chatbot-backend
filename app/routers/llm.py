@@ -148,7 +148,10 @@ async def stream_message(ws: WebSocket, chat_id: UUID):
     except HTTPException as exc:
         code = 1008
         if connected:
-            connected = await _send_event(ws, {"type": "error", "message": str(exc.detail)})
+            if exc.status_code == 429 and isinstance(exc.detail, dict):
+                connected = await _send_event(ws, {"type": "error", "status": 429, **exc.detail})
+            else:
+                connected = await _send_event(ws, {"type": "error", "message": str(exc.detail)})
 
     except Exception:
         code = 1011
@@ -172,7 +175,7 @@ async def generate_dialogue_name(
 ):
     """Сгенерировать имя диалога по chat_id и первому сообщению пользователя"""
 
-    await BOT.get_dialogue(chat_id, user_id=session.user_id)
-    new_dialogue_name = await BOT.generate_dialogue_name(message)
+    source = await BOT.title_source(chat_id, session.user_id, message)
+    new_dialogue_name = await BOT.generate_dialogue_name(source)
 
     return await BOT.change_dialogue_name(chat_id, new_dialogue_name, user_id=session.user_id)
