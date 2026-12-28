@@ -13,8 +13,8 @@ from app.models import DailyGuestUsage, DailyMessageUsage, UserPSQL
 from app.schemas import UserRole
 
 
-GUEST_DAILY_MESSAGE_LIMIT = 2
-GUEST_TOTAL_DAILY_MESSAGE_LIMIT = 4
+GUEST_DAILY_MESSAGE_LIMIT = 5
+GUEST_TOTAL_DAILY_MESSAGE_LIMIT = 20
 MOSCOW = ZoneInfo("Europe/Moscow")
 
 

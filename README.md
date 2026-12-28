@@ -29,6 +29,13 @@ postgres - название пакета, который должен скача
 в POSTGRES_USER пишем логин, под которым будем логиниться при подключении к бд
 в POSTGRES_PASSWORD - пароль
 
+### Создать пользователя с ролью admin
+Команда создает нового пользователя с ролью admin
+UPDATE users
+SET role = 'admin'
+WHERE username = 'твой_логин';
+
+
 ## Переменные окружения
 Воспользуйтесь файлом .env.example. На его основе создайте .env следующим образом.
 
@@ -60,3 +67,4 @@ OLLAMA_TIMEOUT=120 - можно оставить, как есть
 SELECTEL_URL=https://api.selectel.ru/aig/v1 - 
 SELECTEL_MODEL=qwen/qwen3.8-27b - выберите доступную модель (мне нравится qwen)
 SELECTEL_API_KEY=... - здесь ваш секретный ключ Selectel, который выдается при создании router
+
